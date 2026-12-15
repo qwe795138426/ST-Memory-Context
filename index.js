@@ -13278,87 +13278,6 @@ updateRow(1, 0, {4: "王五销毁了图纸..."})
     // ============================================================
     // 🔥 独立向量检索函数 (用于 Hook 和 Fetch Hijack)
     // ============================================================
-    function injectVectorIntoChatArray(chat, vectorText) {
-        if (!Array.isArray(chat) || !vectorText) {
-            return false;
-        }
-
-        let injected = false;
-        const startChatRegex = /\[Start a new chat\]/i;
-
-        const walkAndReplace = (node) => {
-            if (!node) return;
-
-            if (Array.isArray(node)) {
-                node.forEach(walkAndReplace);
-                return;
-            }
-
-            if (typeof node !== 'object') {
-                return;
-            }
-
-            for (const key in node) {
-                if (typeof node[key] === 'string') {
-                    if (node[key].includes('{{VECTOR_MEMORY}}')) {
-                        node[key] = node[key].replace(/\{\{VECTOR_MEMORY\}\}/g, vectorText);
-                        node.isGaigaiVector = true;
-                        if (!node.name) node.name = 'SYSTEM (Merged)';
-                        console.log(`🎯 [向量注入-Hook] 在 ${key} 中替换了 {{VECTOR_MEMORY}}`);
-                        injected = true;
-                    } else if (startChatRegex.test(node[key])) {
-                        node[key] = node[key].replace(startChatRegex, (match) => `${vectorText}\n\n${match}`);
-                        node.isGaigaiVector = true;
-                        if (!node.name) node.name = 'SYSTEM (Merged)';
-                        console.log(`🎯 [向量注入-Hook] 在 ${key} 的 [Start a new Chat] 前插入向量内容`);
-                        injected = true;
-                    }
-                } else if (node[key] && typeof node[key] === 'object') {
-                    walkAndReplace(node[key]);
-                }
-            }
-        };
-
-        walkAndReplace(chat);
-        if (injected) {
-            return true;
-        }
-
-        const alreadyInjected = chat.some((msg) => {
-            if (!msg || typeof msg !== 'object') return false;
-
-            const content = typeof msg.content === 'string'
-                ? msg.content
-                : (msg.parts && msg.parts[0] ? msg.parts[0].text : '');
-
-            return msg.isGaigaiVector === true || (vectorText && typeof content === 'string' && content.includes(vectorText));
-        });
-
-        if (alreadyInjected) {
-            console.log('ℹ️ [向量注入-Hook] 检测到已有向量消息，跳过重复注入');
-            return true;
-        }
-
-        const vectorMessage = {
-            role: 'system',
-            content: '【系统检索到的历史记忆片段】\n\n' + vectorText,
-            isGaigaiVector: true,
-            name: 'SYSTEM (向量化)'
-        };
-
-        let insertIndex = 0;
-        for (let i = chat.length - 1; i >= 0; i--) {
-            if (chat[i] && chat[i].role === 'system') {
-                insertIndex = i + 1;
-                break;
-            }
-        }
-
-        chat.splice(insertIndex, 0, vectorMessage);
-        console.log('✅ [向量注入-Hook] 已将向量内容作为独立 system 消息插入到 chat 数组');
-        return true;
-    }
-
     function cloneForProbe(obj) {
         try {
             return structuredClone(obj);
@@ -13500,7 +13419,7 @@ updateRow(1, 0, {4: "王五销毁了图纸..."})
                 const nextPath = path ? `${path}.${key}` : key;
                 if (typeof node[key] === 'string') {
                     if (mode === 'variable' && node[key].includes('{{VECTOR_MEMORY}}')) {
-                        node[key] = node[key].replace(/\{\{VECTOR_MEMORY\}\}/g, vectorText);
+                        node[key] = node[key].replace(/\{\{VECTOR_MEMORY\}\}/g, () => vectorText);
                         node.isGaigaiVector = true;
                         if (!node.name) node.name = 'SYSTEM (Merged)';
                         console.log(`🎯 [智能注入-变量替换] 在 ${nextPath} 中找到并替换 {{VECTOR_MEMORY}} 标签`);
@@ -13629,8 +13548,12 @@ updateRow(1, 0, {4: "王五销毁了图纸..."})
      * @param {Object} data - 包含 .chat 数组的对象，或直接是 chat 数组
      * @returns {Promise<string>} - 返回向量检索结果文本（用于 Fetch Hijack 热替换）
      */
-    async function executeVectorSearch(data) {
-        let vectorContent = ''; // 默认返回空字符串
+    async function executeVectorSearch(data, signal) {
+        if (signal?.aborted) return '';
+        const { chatId, chat } = SillyTavern.getContext();
+        const last = chat?.at(-1);
+        const text = last?.mes;
+        let vectorContent = '';
 
         try {
             // 兼容处理：如果传入的是数组，包装成对象；如果是对象，直接使用
@@ -13749,8 +13672,11 @@ updateRow(1, 0, {4: "王五销毁了图纸..."})
 
                     // 🛡️ 创建超时 Promise (20秒宽限期，移动端/中转站偶发较慢)
                     const vectorSearchTimeoutMs = 20000;
-                    const timeoutPromise = new Promise((_, reject) => {
-                        setTimeout(() => reject(new Error(`向量检索超时 (${Math.round(vectorSearchTimeoutMs / 1000)}秒)`)), vectorSearchTimeoutMs);
+                    let timeout, stop;
+                    const timeoutPromise = new Promise((resolve, reject) => {
+                        stop = () => resolve([]);
+                        signal?.addEventListener('abort', stop, { once: true });
+                        timeout = setTimeout(() => reject(new Error(`向量检索超时 (${Math.round(vectorSearchTimeoutMs / 1000)}秒)`)), vectorSearchTimeoutMs);
                     });
 
                     let results;
@@ -13763,8 +13689,14 @@ updateRow(1, 0, {4: "王五销毁了图纸..."})
                     } catch (searchError) {
                         // 🛡️ 关键：静默处理，不影响主聊天流程
                         console.warn('⚠️ [向量检索] 执行异常或超时，已跳过，不影响聊天。注意：后台检索请求可能仍会继续完成，但本次发送不会再等待它。', searchError);
-                        return ''; // 直接返回空字符串，让聊天继续
+                        return '';
+                    } finally {
+                        clearTimeout(timeout);
+                        signal?.removeEventListener('abort', stop);
                     }
+                    const current = SillyTavern.getContext();
+                    if (signal?.aborted || !C.masterSwitch || !C.vectorEnabled || current.chatId !== chatId ||
+                        current.chat !== chat || current.chat?.at(-1) !== last || last?.mes !== text) return '';
 
                     // ==================== 💎 名称匹配加权 (Re-ranking) ====================
                     if (results && results.length > 0) {
@@ -14374,16 +14306,6 @@ updateRow(1, 0, {4: "王五销毁了图纸..."})
                 // 监听AI消息生成完成事件（用于解析Memory标签）
                 x.eventSource.on(x.event_types.CHARACTER_MESSAGE_RENDERED, function (id) { omsg(id); });
 
-                // 🆕 监听AI消息生成完成事件（用于自动隐藏楼层）
-                // 🔥 防抖机制：避免短时间内重复触发
-                let hideDebounceTimer = null;
-                let isHiding = false; // 全局锁
-
-                x.eventSource.on(x.event_types.CHARACTER_MESSAGE_RENDERED, async function () {
-                    // ⚠️ 已移除自动隐藏逻辑 - 现在在发送前（fetch拦截时）执行无感隐藏
-                    // 避免重复执行和延迟问题
-                });
-
                 // 监听对话切换事件（用于刷新数据和UI）
                 x.eventSource.on(x.event_types.CHAT_CHANGED, function () { ochat(); });
 
@@ -14489,7 +14411,8 @@ updateRow(1, 0, {4: "王五销毁了图纸..."})
                                 const vectorText = await executeVectorSearch(
                                     (Array.isArray(requestChatAfterOpmt) && requestChatAfterOpmt.length > 0)
                                         ? requestChatAfterOpmt
-                                        : (SillyTavern.getContext()?.chat || [])
+                                        : (SillyTavern.getContext()?.chat || []),
+                                    args[1].signal
                                 );
 
                                 if (!vectorText) {
@@ -14520,7 +14443,7 @@ updateRow(1, 0, {4: "王五销毁了图纸..."})
                     // 2. Legacy SillyTavern: 使用传统事件监听器
                     console.log('✅ [初始化] 使用旧版事件注册 CHAT_COMPLETION_PROMPT_READY');
 
-                    x.eventSource.on(x.event_types.CHAT_COMPLETION_PROMPT_READY, function (ev) {
+                    x.eventSource.on(x.event_types.CHAT_COMPLETION_PROMPT_READY, async function (ev) {
                         // ️ 稳妥版：优先选择“确实带 chat 数组”的事件载体
                         const detailHasChat = !!(ev && ev.detail && Array.isArray(ev.detail.chat));
                         const eventHasChat = !!(ev && Array.isArray(ev.chat));
@@ -14532,22 +14455,14 @@ updateRow(1, 0, {4: "王五销毁了图纸..."})
                             return;
                         }
 
-                        // 彻底深拷贝 chat 数组
-                        let safeChat = safeDeepClone(data.chat);
-
-                        // 关键：构造一个合成对象传给 opmt，覆盖掉 chat 属性
-                        // 这样既保留了 data 里的其他属性，又避开了 opmt 内部读取 ev.detail 的覆盖问题！
-                        const safeEvent = { ...data, chat: safeChat };
-                        opmt(safeEvent);
-
-                        // 关键回写：确保酒馆后续发送请求使用的是“已注入后的副本 chat”
-                        data.chat = safeEvent.chat;
-                        if (ev && ev.detail && typeof ev.detail === 'object') {
-                            ev.detail.chat = safeEvent.chat;
-                        }
-                        if (ev && typeof ev === 'object') {
-                            ev.chat = safeEvent.chat;
-                        }
+                        if (data.dryRun || data.isDryRun || !C.masterSwitch) return;
+                        const original = data.chat;
+                        const safeEvent = { ...data, detail: undefined, chat: safeDeepClone(original) };
+                        await opmt(safeEvent);
+                        // prepareOpenAIMessages returns its original array after awaiting the event.
+                        original.splice(0, original.length, ...safeEvent.chat);
+                        if (ev.detail) ev.detail.chat = original;
+                        ev.chat = original;
                     });
 
                     // 🔥 劫持 window.fetch 以在发送请求前强制等待向量检索
@@ -14687,7 +14602,7 @@ updateRow(1, 0, {4: "王五销毁了图纸..."})
                                         const vectorSource = hasCtxChat ? 'ctx.chat' : 'requestBody(fallback)';
 
                                         // 🔥 强制等待向量检索完成，并获取向量内容文本
-                                        const vectorText = await executeVectorSearch(vectorContextChat);
+                                        const vectorText = await executeVectorSearch(vectorContextChat, args[1]?.signal);
                                         console.log(`🧭 [Fetch Hijack] 向量检索上下文来源: ${vectorSource}`);
                                         console.log(`✅ [Fetch Hijack] 向量检索完成，内容长度: ${vectorText.length}`);
 
